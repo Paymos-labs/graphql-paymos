@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [20, 22]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Typecheck with exactOptionalPropertyTypes
+        run: npx tsc --noEmit --exactOptionalPropertyTypes
+
+      - name: Build dual ESM + CJS
+        run: npm run build
+
+      - name: Run tests (including built ESM/CJS export & subpath hygiene tests)
+        run: npm test
+
+      - name: Verify npm package tarball
+        run: npm pack --dry-run
+
+      - name: Verify standalone ./sdl and ./webhooks imports without graphql installed
+        run: |
+          npm pack
+          TARBALL="$(pwd)/$(ls paymos-graphql-*.tgz | head -n 1)"
+          WORK_DIR="$(mktemp -d)"
+          cd "$WORK_DIR"
+          npm init -y
+          npm pkg set type=module
+          npm install --no-audit --no-fund --omit=peer "$TARBALL"
+          node --input-type=module -e '
+            import { createPaymosTypeDefs, PAYMOS_FIAT_CURRENCIES, PAYMOS_DEPOSIT_NETWORKS, PAYMOS_WITHDRAWAL_NETWORKS, PAYMOS_ASSETS } from "@paymos/graphql/sdl";
+            import { createPaymosWebhookHandler, PAYMOS_WEBHOOK_EVENTS } from "@paymos/graphql/webhooks";
+            const sdl = createPaymosTypeDefs({ enableRefunds: true, enablePayouts: true, enableSandbox: true });
+            if (!sdl.includes("enum PaymosDepositNetwork")) throw new Error("missing SDL");
+            if (PAYMOS_FIAT_CURRENCIES.length !== 45) throw new Error("fiat count");
+            if (PAYMOS_DEPOSIT_NETWORKS.length !== 13) throw new Error("deposit net count");
+            if (PAYMOS_WITHDRAWAL_NETWORKS.length !== 11) throw new Error("withdrawal net count");
+            if (PAYMOS_ASSETS.length !== 5) throw new Error("assets count");
+            if (PAYMOS_WEBHOOK_EVENTS.length !== 18) throw new Error("webhook events count");
+            const handler = createPaymosWebhookHandler({ secret: "whsec_ci", onEvent: () => undefined });
+            if (typeof handler !== "function") throw new Error("handler");
+            console.log("STANDALONE_SUBPATHS_ESM_PASS");
+          '
+          node -e '
+            const sdl = require("@paymos/graphql/sdl");
+            const wh = require("@paymos/graphql/webhooks");
+            if (sdl.PAYMOS_FIAT_CURRENCIES.length !== 45) throw new Error("cjs fiat count");
+            if (typeof wh.createPaymosWebhookHandler !== "function") throw new Error("cjs handler");
+            console.log("STANDALONE_SUBPATHS_CJS_PASS");
+          '
