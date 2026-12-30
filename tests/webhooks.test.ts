@@ -469,4 +469,139 @@ describe("Paymos webhook verification & Web Fetch handler (@paymos/graphql/webho
     expect(surrogateErr).toBeInstanceOf(PaymosWebhookPayloadError);
     expect((surrogateErr as PaymosWebhookPayloadError).reason).toBe("invalid_utf8");
   });
+
+  it("R10-A5-07: enforces explicit whsec_live_/whsec_test_ prefix vs strict boolean data.is_test BEFORE dedupeStore.tryStart and onEvent", async () => {
+    let tryStartCalls = 0;
+    let onEventCalls = 0;
+    const baseStore = new InMemoryWebhookDedupeStore();
+    const spyStore: PaymosWebhookDedupeStore = {
+      tryStart(eventId) {
+        tryStartCalls += 1;
+        return baseStore.tryStart(eventId);
+      },
+      markProcessed(eventId) {
+        return baseStore.markProcessed(eventId);
+      },
+      release(eventId) {
+        return baseStore.release(eventId);
+      },
+    };
+
+    const liveHandler = createPaymosWebhookHandler({
+      secret: "whsec_live_graphql_prod",
+      nowSeconds: NOW,
+      dedupeStore: spyStore,
+      onEvent: () => {
+        onEventCalls += 1;
+      },
+    });
+
+    for (const badData of [
+      { invoice_id: "inv_1", is_test: true },
+      { invoice_id: "inv_2" },
+      { invoice_id: "inv_3", is_test: null },
+      { invoice_id: "inv_4", is_test: "false" },
+      { invoice_id: "inv_5", is_test: 0 },
+      { invoice_id: "inv_6", is_test: 1 },
+    ]) {
+      const res = await liveHandler(
+        makeSignedRequest(makePayload({ data: badData }), { secret: "whsec_live_graphql_prod" }),
+      );
+      expect(res.status).toBe(403);
+      expect(res.headers.get("content-type")).toBe("application/problem+json; charset=utf-8");
+      expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      expect(await res.json()).toEqual({
+        type: "https://paymos.io/docs/errors/codes#environment_mismatch",
+        title: "Forbidden",
+        status: 403,
+        detail: "Webhook event environment does not match the signing secret environment.",
+        code: "environment_mismatch",
+      });
+    }
+    expect(tryStartCalls).toBe(0);
+    expect(onEventCalls).toBe(0);
+
+    const liveOk = await liveHandler(
+      makeSignedRequest(
+        makePayload({ event_id: "evt_gql_live_ok", data: { invoice_id: "inv_ok", is_test: false } }),
+        { secret: "whsec_live_graphql_prod" },
+      ),
+    );
+    expect(liveOk.status).toBe(200);
+    expect(tryStartCalls).toBe(1);
+    expect(onEventCalls).toBe(1);
+
+    // whsec_test_* rejects false, missing, "true", 1 BEFORE dedupeStore.tryStart
+    let testTryStarts = 0;
+    const testHandler = createPaymosWebhookHandler({
+      secret: "whsec_test_graphql_sandbox",
+      nowSeconds: NOW,
+      dedupeStore: {
+        tryStart: () => {
+          testTryStarts += 1;
+          return "acquired";
+        },
+        markProcessed: () => undefined,
+        release: () => undefined,
+      },
+      onEvent: () => undefined,
+    });
+    for (const badData of [
+      { invoice_id: "inv_1", is_test: false },
+      { invoice_id: "inv_2" },
+      { invoice_id: "inv_3", is_test: "true" },
+      { invoice_id: "inv_4", is_test: 1 },
+    ]) {
+      const res = await testHandler(
+        makeSignedRequest(makePayload({ data: badData }), { secret: "whsec_test_graphql_sandbox" }),
+      );
+      expect(res.status).toBe(403);
+      expect(((await res.json()) as { code: string }).code).toBe("environment_mismatch");
+    }
+    expect(testTryStarts).toBe(0);
+
+    // Rotated secrets array enforces exact matched secret prefix
+    let rotEvents = 0;
+    const rotHandler = createPaymosWebhookHandler({
+      secret: ["whsec_live_gql_new", "whsec_test_gql_old"],
+      nowSeconds: NOW,
+      onEvent: () => {
+        rotEvents += 1;
+      },
+    });
+    const rotMismatch = await rotHandler(
+      makeSignedRequest(makePayload({ event_id: "evt_gql_rot_bad", data: { is_test: false } }), {
+        secret: "whsec_test_gql_old",
+      }),
+    );
+    expect(rotMismatch.status).toBe(403);
+    expect(rotEvents).toBe(0);
+
+    const rotOkTest = await rotHandler(
+      makeSignedRequest(makePayload({ event_id: "evt_gql_rot_test_ok", data: { is_test: true } }), {
+        secret: "whsec_test_gql_old",
+      }),
+    );
+    expect(rotOkTest.status).toBe(200);
+    const rotOkLive = await rotHandler(
+      makeSignedRequest(makePayload({ event_id: "evt_gql_rot_live_ok", data: { is_test: false } }), {
+        secret: "whsec_live_gql_new",
+      }),
+    );
+    expect(rotOkLive.status).toBe(200);
+    expect(rotEvents).toBe(2);
+
+    // Generic unprefixed whsec_* remains backwards compatible without data.is_test
+    const genericOk = await createPaymosWebhookHandler({
+      secret: "whsec_generic_gql",
+      nowSeconds: NOW,
+      onEvent: () => undefined,
+    })(
+      makeSignedRequest(makePayload({ event_id: "evt_gql_gen", data: { invoice_id: "inv_gen" } }), {
+        secret: "whsec_generic_gql",
+      }),
+    );
+    expect(genericOk.status).toBe(200);
+  });
 });

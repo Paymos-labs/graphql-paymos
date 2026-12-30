@@ -77,6 +77,18 @@ const server = new ApolloServer<AppContext>({
           extensions: { code: "UNAUTHENTICATED" },
         });
       }
+      if (ctx.role !== "merchant" && ctx.role !== "finance") {
+        throw new GraphQLError("Merchant or finance role required.", {
+          extensions: { code: "FORBIDDEN" },
+        });
+      }
+    },
+    authorizeRefund: (_action, ctx) => {
+      if (ctx.role !== "finance") {
+        throw new GraphQLError("Finance role required for refunds.", {
+          extensions: { code: "FORBIDDEN" },
+        });
+      }
     },
     authorizePayout: (_action, ctx) => {
       if (ctx.role !== "finance") {
@@ -92,16 +104,20 @@ const server = new ApolloServer<AppContext>({
 });
 
 await startStandaloneServer(server, {
-  context: async ({ req }) => ({
-    userId: req.headers["x-user-id"] ? String(req.headers["x-user-id"]) : null,
-    role: "finance",
-    ...createPaymosGraphQLContext({
-      client: paymentClient,
-      payoutClient,
-      enableRefunds: true,
-      enablePayouts: true,
-    }),
-  }),
+  context: async ({ req }) => {
+    // Resolve userId and role from your verified server session/JWT, never from raw client headers
+    const session = await verifySession(req);
+    return {
+      userId: session?.userId ?? null,
+      role: session?.role ?? "anonymous",
+      ...createPaymosGraphQLContext({
+        client: paymentClient,
+        payoutClient,
+        enableRefunds: true,
+        enablePayouts: true,
+      }),
+    };
+  },
 });
 ```
 
@@ -123,19 +139,35 @@ const paymentClient = new PaymosClient({
   apiSecret: process.env.PAYMOS_API_SECRET!,
 });
 
-const schema = createPaymosExecutableSchema({
+const schema = createPaymosExecutableSchema<AppContext>({
   client: paymentClient,
   enableRefunds: true,
+  authorize: (_action, ctx) => {
+    if (!ctx.userId || (ctx.role !== "merchant" && ctx.role !== "finance")) {
+      throw new GraphQLError("Forbidden.", { extensions: { code: "FORBIDDEN" } });
+    }
+  },
+  authorizeRefund: (_action, ctx) => {
+    if (ctx.role !== "finance") {
+      throw new GraphQLError("Finance role required for refunds.", { extensions: { code: "FORBIDDEN" } });
+    }
+  },
 });
 
 const yoga = createYoga({
   schema,
-  context: ({ request }) =>
-    createPaymosGraphQLContext({
-      client: paymentClient,
-      enableRefunds: true,
-      signal: request.signal,
-    }),
+  context: async ({ request }) => {
+    const session = await verifySession(request);
+    return {
+      userId: session?.userId ?? null,
+      role: session?.role ?? "anonymous",
+      ...createPaymosGraphQLContext({
+        client: paymentClient,
+        enableRefunds: true,
+        signal: request.signal,
+      }),
+    };
+  },
 });
 
 createServer(yoga).listen(4000);
