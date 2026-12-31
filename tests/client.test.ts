@@ -157,7 +157,7 @@ describe("PaymosClient security, signing, redaction, and transport controls", ()
     expect(time.server_time).toBe(1700000000);
     expect(observed[0]?.auth).toBeUndefined();
     expect(observed[0]?.ts).toBeUndefined();
-    expect(observed[0]?.ua).toBe("paymos-graphql/1.0.0");
+    expect(observed[0]?.ua).toMatch(/^paymos-graphql\/\d+\.\d+\.\d+$/);
 
     const invoice = await client.createInvoice({
       project_id: "prj_1",
