@@ -116,14 +116,15 @@ export interface CreatePaymosResolversOptions<TContext = unknown> {
    */
   readonly enableSandbox?: boolean | undefined;
   /**
-   * Authorization guard invoked BEFORE input validation and BEFORE every Paymos query, mutation,
-   * and nested relational field resolver runs.
+   * Required authorization guard invoked BEFORE input validation and BEFORE every Paymos query,
+   * mutation, and nested relational field resolver runs.
    *
-   * Throw `new GraphQLError("...", { extensions: { code: "UNAUTHENTICATED" | "FORBIDDEN" } })` to return
-   * a specific client-safe auth error. Arbitrary `Error` exceptions are automatically masked to a static
-   * `FORBIDDEN` `GraphQLError` without leaking `err.message`.
+   * Fails closed at construction (`PaymosConfigurationError`) if omitted or not a function.
+   * Return `false` or throw `new GraphQLError("...", { extensions: { code: "UNAUTHENTICATED" | "FORBIDDEN" } })`
+   * to reject a request without calling the Paymos API. Arbitrary `Error` exceptions are automatically
+   * masked to a static `FORBIDDEN` `GraphQLError` without leaking `err.message`.
    */
-  readonly authorize?: PaymosGraphQLAuthorizeFn<TContext> | undefined;
+  readonly authorize: PaymosGraphQLAuthorizeFn<TContext>;
   /** Optional additional authorization hook invoked for refund operations (in addition to `authorize`). */
   readonly authorizeRefund?: PaymosGraphQLAuthorizeFn<TContext> | undefined;
   /** Optional additional authorization hook invoked for payout/balance operations (in addition to `authorize`). */
@@ -861,7 +862,8 @@ function defaultGetSignal<TContext>(context: TContext): AbortSignal | undefined 
  * GraphQL Yoga v5, Envelop, Mercurius, `@graphql-tools/schema`, and raw `graphql-js`.
  *
  * Security guarantees:
- * - Authorization hooks (`authorize`, `authorizeRefund`, `authorizePayout`, `authorizeSandbox`) run
+ * - `authorize` is **required** at construction (`PaymosConfigurationError` if omitted) and, together
+ *   with optional per-tier hooks (`authorizeRefund`, `authorizePayout`, `authorizeSandbox`), runs
  *   BEFORE input validation and BEFORE every root query, mutation, and nested relational resolver.
  * - Refunds (`enableRefunds`), payouts (`enablePayouts`), and sandbox simulations (`enableSandbox`)
  *   are all **disabled by default** and strictly opt-in.
@@ -878,14 +880,25 @@ export function createPaymosResolvers<TContext = PaymosGraphQLContext>(
     throw new PaymosConfigurationError("createPaymosResolvers() options are required.");
   }
 
+  if (typeof options.authorize !== "function") {
+    throw new PaymosConfigurationError(
+      "createPaymosResolvers() requires an explicit `authorize(action, context, info)` function.",
+    );
+  }
+
+  const authorize = options.authorize;
+  const authorizeRefund = options.authorizeRefund;
+  const authorizePayout = options.authorizePayout;
+  const authorizeSandbox = options.authorizeSandbox;
+  const onError = options.onError;
+
   for (const [hookName, hookFn] of [
-    ["authorize", options.authorize],
-    ["authorizeRefund", options.authorizeRefund],
-    ["authorizePayout", options.authorizePayout],
-    ["authorizeSandbox", options.authorizeSandbox],
+    ["authorizeRefund", authorizeRefund],
+    ["authorizePayout", authorizePayout],
+    ["authorizeSandbox", authorizeSandbox],
     ["getLoaders", options.getLoaders],
     ["getSignal", options.getSignal],
-    ["onError", options.onError],
+    ["onError", onError],
   ] as const) {
     if (hookFn !== undefined && typeof hookFn !== "function") {
       throw new PaymosConfigurationError(`createPaymosResolvers() ${hookName} must be a function.`);
@@ -931,27 +944,25 @@ export function createPaymosResolvers<TContext = PaymosGraphQLContext>(
     tierHooks: readonly (PaymosGraphQLAuthorizeFn<TContext> | undefined)[],
     fn: (loaders: PaymosLoaders | undefined, signal: AbortSignal | undefined) => Promise<TResult>,
   ): Promise<TResult> {
-    const notifyError = options.onError
+    const notifyError = onError
       ? (err: unknown) => {
-          options.onError?.(err, action);
+          onError(err, action);
         }
       : undefined;
 
-    // 1. Enforce authorization FIRST before input validation or upstream API access.
-    //    Returning `false` fails closed immediately with FORBIDDEN (HTTP 403).
+    // 1. Enforce mandatory authorization FIRST before input validation or upstream API access.
+    //    Returning `false` (or any non-boolean/non-undefined value) or throwing fails closed immediately.
     try {
-      if (options.authorize) {
-        const verdict = await options.authorize(action, context, info);
-        if (verdict === false) {
-          throw new GraphQLError("Not authorized to perform this Paymos operation.", {
-            extensions: { code: "FORBIDDEN" },
-          });
-        }
+      const baseVerdict = await authorize(action, context, info);
+      if (baseVerdict !== true && baseVerdict !== undefined) {
+        throw new GraphQLError("Not authorized to perform this Paymos operation.", {
+          extensions: { code: "FORBIDDEN" },
+        });
       }
       for (const tierHook of tierHooks) {
         if (tierHook) {
           const verdict = await tierHook(action, context, info);
-          if (verdict === false) {
+          if (verdict !== true && verdict !== undefined) {
             throw new GraphQLError("Not authorized to perform this Paymos operation.", {
               extensions: { code: "FORBIDDEN" },
             });
@@ -1521,7 +1532,7 @@ export function createPaymosResolvers<TContext = PaymosGraphQLContext>(
         { fieldName: "paymosRefund", parentType: "Query", operation: "query", scope: "refund" },
         context,
         info,
-        [options.authorizeRefund],
+        [authorizeRefund],
         async (loaders, signal) => {
           const refundId = validatePrefixedId(args?.id, "wdr", "id");
           const refund = isLoaderLike(loaders?.refundById)
@@ -1541,7 +1552,7 @@ export function createPaymosResolvers<TContext = PaymosGraphQLContext>(
         { fieldName: "paymosRefunds", parentType: "Query", operation: "query", scope: "refund" },
         context,
         info,
-        [options.authorizeRefund],
+        [authorizeRefund],
         async (loaders, signal) => {
           const filter = args?.filter;
           const params: ListRefundsParams = {};
@@ -1600,7 +1611,7 @@ export function createPaymosResolvers<TContext = PaymosGraphQLContext>(
         },
         context,
         info,
-        [options.authorizeRefund],
+        [authorizeRefund],
         async (loaders, signal) => {
           const input = args?.input;
           if (!input || typeof input !== "object") {
@@ -1649,7 +1660,7 @@ export function createPaymosResolvers<TContext = PaymosGraphQLContext>(
           },
           context,
           info,
-          [options.authorizeRefund],
+          [authorizeRefund],
           async (loaders, signal) => {
             if (!parent || typeof parent.invoiceId !== "string" || parent.invoiceId === "") {
               return null;
@@ -1676,7 +1687,7 @@ export function createPaymosResolvers<TContext = PaymosGraphQLContext>(
         { fieldName: "paymosBalances", parentType: "Query", operation: "query", scope: "payout" },
         context,
         info,
-        [options.authorizePayout],
+        [authorizePayout],
         async (_loaders, signal) => {
           const balances = await payoutClient.getBalances(callOpts(signal));
           return balances.map(mapBalance);
@@ -1688,7 +1699,7 @@ export function createPaymosResolvers<TContext = PaymosGraphQLContext>(
         { fieldName: "paymosWithdrawal", parentType: "Query", operation: "query", scope: "payout" },
         context,
         info,
-        [options.authorizePayout],
+        [authorizePayout],
         async (loaders, signal) => {
           const withdrawalId = validatePrefixedId(args?.id, "wdr", "id");
           const withdrawal = isLoaderLike(loaders?.withdrawalById)
@@ -1713,7 +1724,7 @@ export function createPaymosResolvers<TContext = PaymosGraphQLContext>(
         },
         context,
         info,
-        [options.authorizePayout],
+        [authorizePayout],
         async (_loaders, signal) => {
           const filter = args?.filter;
           const params: ListWithdrawalsParams = {};
@@ -1772,7 +1783,7 @@ export function createPaymosResolvers<TContext = PaymosGraphQLContext>(
         },
         context,
         info,
-        [options.authorizePayout],
+        [authorizePayout],
         async (loaders, signal) => {
           const input = args?.input;
           if (!input || typeof input !== "object") {
@@ -1820,7 +1831,7 @@ export function createPaymosResolvers<TContext = PaymosGraphQLContext>(
         },
         context,
         info,
-        [options.authorizePayout],
+        [authorizePayout],
         async (loaders, signal) => {
           const input = args?.input;
           if (!input || typeof input !== "object") {
@@ -1849,7 +1860,7 @@ export function createPaymosResolvers<TContext = PaymosGraphQLContext>(
           },
           context,
           info,
-          [options.authorizePayout],
+          [authorizePayout],
           async (loaders, signal) => {
             if (!parent || typeof parent.withdrawalId !== "string" || parent.withdrawalId === "") {
               return null;
@@ -1884,7 +1895,7 @@ export function createPaymosResolvers<TContext = PaymosGraphQLContext>(
         },
         context,
         info,
-        [options.authorizeSandbox],
+        [authorizeSandbox],
         async (loaders, signal) => {
           const input = args?.input;
           if (!input || typeof input !== "object") {
@@ -1917,7 +1928,7 @@ export function createPaymosResolvers<TContext = PaymosGraphQLContext>(
         },
         context,
         info,
-        [options.authorizeSandbox],
+        [authorizeSandbox],
         async (loaders, signal) => {
           const input = args?.input;
           if (!input || typeof input !== "object") {
@@ -1961,7 +1972,7 @@ export function createPaymosResolvers<TContext = PaymosGraphQLContext>(
           },
           context,
           info,
-          [options.authorizeRefund, options.authorizeSandbox],
+          [authorizeRefund, authorizeSandbox],
           async (loaders, signal) => {
             const input = args?.input;
             if (!input || typeof input !== "object") {
@@ -1992,7 +2003,7 @@ export function createPaymosResolvers<TContext = PaymosGraphQLContext>(
           },
           context,
           info,
-          [options.authorizePayout, options.authorizeSandbox],
+          [authorizePayout, authorizeSandbox],
           async (loaders, signal) => {
             const input = args?.input;
             if (!input || typeof input !== "object") {

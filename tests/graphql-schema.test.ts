@@ -18,6 +18,7 @@ import {
 } from "../src/index.js";
 
 const servers: Server[] = [];
+const allowAll = () => true;
 
 async function startHttpServer(
   handler: (req: IncomingMessage, res: ServerResponse, rawBody: string) => void | Promise<void>,
@@ -671,6 +672,7 @@ describe("Paymos GraphQL executable schema, resolvers, DataLoaders, RBAC, and Gr
       enableRefunds: true,
       enablePayouts: true,
       enableSandbox: true,
+      authorize: allowAll,
     });
     expect(validateSchema(schema)).toEqual([]);
 
@@ -876,6 +878,7 @@ describe("Paymos GraphQL executable schema, resolvers, DataLoaders, RBAC, and Gr
       payoutClient,
       enableRefunds: true,
       enablePayouts: true,
+      authorize: allowAll,
     });
 
     const yogaA = createYoga({
@@ -920,6 +923,7 @@ describe("Paymos GraphQL executable schema, resolvers, DataLoaders, RBAC, and Gr
         resolvers: createPaymosResolvers<PaymosGraphQLContext>({
           client: paymentClient,
           enableRefunds: true,
+          authorize: allowAll,
         }),
       }),
       context: () => createPaymosGraphQLContext({ client: paymentClient, enableRefunds: true }),
@@ -1091,7 +1095,10 @@ describe("Paymos GraphQL executable schema, resolvers, DataLoaders, RBAC, and Gr
     const payoutLive = new PaymosClient({ payoutApiKey: "rk_live_1", payoutApiSecret: "sk_live_1" });
 
     // 1. Default schema excludes refunds, payouts, and sandbox
-    const defaultSchema = createPaymosExecutableSchema({ client: paymentTest });
+    const defaultSchema = createPaymosExecutableSchema({
+      client: paymentTest,
+      authorize: allowAll,
+    });
     const unmountedRes = await graphql({
       schema: defaultSchema,
       source: `query { paymosBalances { currency } }`,
@@ -1100,7 +1107,11 @@ describe("Paymos GraphQL executable schema, resolvers, DataLoaders, RBAC, and Gr
 
     // 2. enablePayouts without payoutClient fails closed
     expect(() =>
-      createPaymosExecutableSchema({ client: paymentTest, enablePayouts: true }),
+      createPaymosExecutableSchema({
+        client: paymentTest,
+        enablePayouts: true,
+        authorize: allowAll,
+      }),
     ).toThrow(PaymosConfigurationError);
 
     // 3. enablePayouts reusing same client instance fails closed
@@ -1115,6 +1126,7 @@ describe("Paymos GraphQL executable schema, resolvers, DataLoaders, RBAC, and Gr
         client: dualClient,
         payoutClient: dualClient,
         enablePayouts: true,
+        authorize: allowAll,
       }),
     ).toThrow(PaymosConfigurationError);
 
@@ -1124,12 +1136,17 @@ describe("Paymos GraphQL executable schema, resolvers, DataLoaders, RBAC, and Gr
         client: paymentTest,
         payoutClient: payoutLive,
         enablePayouts: true,
+        authorize: allowAll,
       }),
     ).toThrow(PaymosConfigurationError);
 
     // 5. enableSandbox with live keys FAILS CLOSED!
     expect(() =>
-      createPaymosExecutableSchema({ client: paymentLive, enableSandbox: true }),
+      createPaymosExecutableSchema({
+        client: paymentLive,
+        enableSandbox: true,
+        authorize: allowAll,
+      }),
     ).toThrow(PaymosConfigurationError);
     expect(() =>
       createPaymosExecutableSchema({
@@ -1137,6 +1154,7 @@ describe("Paymos GraphQL executable schema, resolvers, DataLoaders, RBAC, and Gr
         payoutClient: payoutLive,
         enablePayouts: true,
         enableSandbox: true,
+        authorize: allowAll,
       }),
     ).toThrow(PaymosConfigurationError);
 
@@ -1146,6 +1164,7 @@ describe("Paymos GraphQL executable schema, resolvers, DataLoaders, RBAC, and Gr
       payoutClient: new PaymosClient({ payoutApiKey: "rk_test_1", payoutApiSecret: "sk_test_1" }),
       enableRefunds: true,
       enablePayouts: true,
+      authorize: allowAll,
     });
 
     const nearRes = await graphql({
@@ -1194,6 +1213,7 @@ describe("Paymos GraphQL executable schema, resolvers, DataLoaders, RBAC, and Gr
     const schema = createPaymosExecutableSchema({
       client: paymentClient,
       enableRefunds: true,
+      authorize: allowAll,
       onError: (err) => observedErrors.push(err),
     });
 
@@ -1403,6 +1423,7 @@ describe("Paymos GraphQL executable schema, resolvers, DataLoaders, RBAC, and Gr
       client: paymentClient,
       enableRefunds: true,
       enableSandbox: true,
+      authorize: allowAll,
     });
 
     // 1. 200k-char cursor -> BAD_USER_INPUT
@@ -1513,7 +1534,10 @@ describe("Paymos GraphQL executable schema, resolvers, DataLoaders, RBAC, and Gr
       baseUrl: url,
       retry: false,
     });
-    const schema = createPaymosExecutableSchema({ client: paymentClient });
+    const schema = createPaymosExecutableSchema({
+      client: paymentClient,
+      authorize: allowAll,
+    });
 
     // 1. Partial paymosLoaders missing prime() and other loaders -> createPaymosInvoice succeeds cleanly!
     const partialRes = await graphql({
@@ -1596,6 +1620,7 @@ describe("Paymos GraphQL executable schema, resolvers, DataLoaders, RBAC, and Gr
 
     const schema = createPaymosExecutableSchema<{ customSignal: AbortSignal; paymosLoaders: ReturnType<typeof createPaymosLoaders> }>({
       client: paymentClient,
+      authorize: allowAll,
       getSignal: (ctx) => ctx.customSignal,
     });
 
@@ -1621,6 +1646,7 @@ describe("Paymos GraphQL executable schema, resolvers, DataLoaders, RBAC, and Gr
     // LOW-2: malformed { aborted: true } (missing EventTarget methods) behaves identically across defaultGetSignal and custom getSignal
     const customSchemaBadSig = createPaymosExecutableSchema<{ customSignal: unknown }>({
       client: paymentClient,
+      authorize: allowAll,
       getSignal: (ctx) => ctx.customSignal as AbortSignal,
     });
     const customBadSigRes = await graphql({
@@ -1768,5 +1794,86 @@ describe("Paymos GraphQL executable schema, resolvers, DataLoaders, RBAC, and Gr
     const duckLoaders = createPaymosLoaders({ client: fastClient, signal: duckSignal });
     const duckInv = await duckLoaders.invoiceById.load("inv_duck", { signal: duckSignal });
     expect(duckInv.invoice_id).toBe("inv_duck");
+  });
+
+  it("fails closed at construction when authorize is omitted and blocks upstream calls on authorize rejection (Class 1)", async () => {
+    const mock = createMockPaymosApi();
+    const { url } = await mock.start();
+    const paymentClient = new PaymosClient({
+      apiKey: "pk_test_fail_closed",
+      apiSecret: "sk_test_fail_closed",
+      baseUrl: url,
+      retry: false,
+    });
+
+    // Omitted, undefined, or non-function authorize MUST throw PaymosConfigurationError
+    expect(() =>
+      createPaymosResolvers({ client: paymentClient } as unknown as Parameters<
+        typeof createPaymosResolvers
+      >[0]),
+    ).toThrow(PaymosConfigurationError);
+
+    expect(() =>
+      createPaymosResolvers({
+        client: paymentClient,
+        authorize: undefined,
+      } as unknown as Parameters<typeof createPaymosResolvers>[0]),
+    ).toThrow(PaymosConfigurationError);
+
+    expect(() =>
+      createPaymosResolvers({
+        client: paymentClient,
+        authorize: "not-a-function",
+      } as unknown as Parameters<typeof createPaymosResolvers>[0]),
+    ).toThrow(PaymosConfigurationError);
+
+    expect(() =>
+      createPaymosExecutableSchema({ client: paymentClient } as unknown as Parameters<
+        typeof createPaymosExecutableSchema
+      >[0]),
+    ).toThrow(PaymosConfigurationError);
+
+    // Mutating options.authorize post-construction MUST NOT bypass the captured authorize guard
+    const mutableOptions: {
+      client: PaymosClient;
+      authorize: (() => boolean) | undefined;
+    } = {
+      client: paymentClient,
+      authorize: () => false,
+    };
+    const schemaMut = createPaymosExecutableSchema(
+      mutableOptions as Parameters<typeof createPaymosExecutableSchema>[0],
+    );
+    mutableOptions.authorize = undefined;
+
+    const deniedRes = await graphql({
+      schema: schemaMut,
+      source: `query { paymosServerTime { serverTime } }`,
+    });
+    expect(deniedRes.errors).toHaveLength(1);
+    expect(deniedRes.errors![0]!.extensions).toEqual({
+      code: "FORBIDDEN",
+      http: { status: 403 },
+    });
+    expect(mock.requests).toHaveLength(0);
+
+    // Throwing arbitrary Error in authorize() fails closed without leaking internal message or calling upstream
+    const schemaThrow = createPaymosExecutableSchema({
+      client: paymentClient,
+      authorize: () => {
+        throw new Error("INTERNAL_JWT_SECRET_LEAK_CANARY");
+      },
+    });
+    const throwRes = await graphql({
+      schema: schemaThrow,
+      source: `mutation { createPaymosInvoice(input: { projectId: "prj_1", amount: "10.00", currency: USD, externalOrderId: "ord-denied" }) { invoiceId } }`,
+    });
+    expect(throwRes.errors).toHaveLength(1);
+    expect(throwRes.errors![0]!.extensions).toEqual({
+      code: "FORBIDDEN",
+      http: { status: 403 },
+    });
+    expect(JSON.stringify(throwRes)).not.toContain("INTERNAL_JWT_SECRET_LEAK_CANARY");
+    expect(mock.requests).toHaveLength(0);
   });
 });

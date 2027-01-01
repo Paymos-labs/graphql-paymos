@@ -14,7 +14,7 @@ Paymos is a custodial crypto payment processor accepting **4 stablecoins** (`USD
 
 ## Security-First Design
 
-- **Auth-first resolver guards:** Supply `authorize(action, context, info)` (plus optional per-tier `authorizeRefund`, `authorizePayout`, and `authorizeSandbox` hooks). Guards execute **before** input validation and **before** every root query, mutation, and nested relational field resolver. Arbitrary thrown `Error` instances are automatically masked to a static `FORBIDDEN` `GraphQLError` without leaking `err.message`.
+- **Mandatory auth-first resolver guards:** `authorize(action, context, info)` is **required** (omitting it throws `PaymosConfigurationError` at construction), alongside optional per-tier `authorizeRefund`, `authorizePayout`, and `authorizeSandbox` hooks. Guards execute **before** input validation and **before** every root query, mutation, and nested relational field resolver. Returning `false` or throwing an arbitrary `Error` fails closed to a static `FORBIDDEN` `GraphQLError` without leaking `err.message`.
 - **Dangerous operations strictly opt-in:** Refunds (`enableRefunds`), payouts & balances (`enablePayouts`), and sandbox simulations (`enableSandbox`) are **excluded by default** from both the generated SDL and the resolver map.
 - **Payment vs. Payout key boundary:** Enabling `enablePayouts: true` requires a separate `payoutClient` or dedicated `payoutApiKey` / `payoutApiSecret` (`rk_test_*` / `rk_live_*` + `sk_test_*` / `sk_live_*`) matching the payment client's environment. Sandbox simulations fail closed if live keys (`pk_live_*` / `rk_live_*`) are configured.
 - **Request-scoped DataLoaders (`PaymosLoaders`):** Eliminates N+1 upstream calls on nested relations (`PaymosPaymentChannelDeposit.paymentChannel`, `PaymosRefund.invoice`, `PaymosInvoiceListItem.invoice`, `PaymosWithdrawalListItem.withdrawal`) with bounded cardinality (`maxEntries`, default `500`) and immediate negative-cache eviction on rejection.
@@ -176,23 +176,47 @@ createServer(yoga).listen(4000);
 ### 3. Raw `graphql-js`
 
 ```ts
-import { graphql } from "graphql";
+import { GraphQLError, graphql } from "graphql";
 import {
   PaymosClient,
   createPaymosExecutableSchema,
   createPaymosGraphQLContext,
+  type PaymosGraphQLContext,
 } from "@paymos/graphql";
+
+interface AppContext extends PaymosGraphQLContext {
+  userId: string | null;
+  role: "anonymous" | "merchant";
+}
 
 const paymentClient = new PaymosClient({
   apiKey: process.env.PAYMOS_API_KEY!,
   apiSecret: process.env.PAYMOS_API_SECRET!,
 });
 
-const schema = createPaymosExecutableSchema({ client: paymentClient });
+const schema = createPaymosExecutableSchema<AppContext>({
+  client: paymentClient,
+  authorize: (_action, ctx) => {
+    if (!ctx.userId) {
+      throw new GraphQLError("Authentication required.", {
+        extensions: { code: "UNAUTHENTICATED" },
+      });
+    }
+    if (ctx.role !== "merchant") {
+      throw new GraphQLError("Merchant role required.", {
+        extensions: { code: "FORBIDDEN" },
+      });
+    }
+  },
+});
 
 const result = await graphql({
   schema,
-  contextValue: createPaymosGraphQLContext({ client: paymentClient }),
+  contextValue: {
+    userId: "usr_1",
+    role: "merchant",
+    ...createPaymosGraphQLContext({ client: paymentClient }),
+  },
   source: `
     mutation CreateInvoice($input: CreatePaymosInvoiceInput!) {
       createPaymosInvoice(input: $input) {

@@ -11,13 +11,16 @@ export type CreatePaymosExecutableSchemaOptions<TContext = PaymosGraphQLContext>
  * Builds a standalone executable `GraphQLSchema` using pure `graphql` (`graphql@16`) with
  * zero `@graphql-tools/schema` runtime dependency.
  *
+ * Requires an explicit `options.authorize` hook (fails closed with `PaymosConfigurationError`
+ * if omitted).
+ *
  * Works directly with `graphql()` from `graphql-js`, **GraphQL Yoga v5** (`createYoga({ schema })`),
  * **Apollo Server v4** (`new ApolloServer({ schema })`), **Envelop**, and **Mercurius**.
  */
 export function createPaymosExecutableSchema<TContext = PaymosGraphQLContext>(
   options: CreatePaymosExecutableSchemaOptions<TContext>,
 ): GraphQLSchema {
-  // Validate credentials, opt-in boundaries, and sandbox test-key constraints first.
+  // Validate required authorize hook, credentials, opt-in boundaries, and sandbox test-key constraints first.
   const resolvers = createPaymosResolvers(options);
   const typeDefs = createPaymosTypeDefs({
     enableRefunds: options.enableRefunds === true,
