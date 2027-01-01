@@ -1,6 +1,6 @@
 {
   "name": "@paymos/graphql",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Official Paymos GraphQL integration with modular SDL, opt-in resolvers, request-scoped DataLoaders, canonical HMAC-SHA256 Merchant API client, and Web Fetch webhook verification.",
   "keywords": [
     "graphql",
